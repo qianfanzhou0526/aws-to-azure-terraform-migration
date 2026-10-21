@@ -1,0 +1,38 @@
+#cloud-config
+# Backend VM 初期化: 移行検証用の簡易 Web（Python HTTP Server）を HTTP/${http_port} で起動する。
+# アプリケーションログは journald -> rsyslog -> Syslog とし、AMA + DCR で Log Analytics へ収集する。
+package_update: true
+packages:
+  - rsyslog
+
+write_files:
+  - path: /etc/systemd/system/${service_name}.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Simple Python HTTP Server for migration verification
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart=/usr/bin/python3 -m http.server ${http_port} --directory /var/www
+      Environment=PYTHONUNBUFFERED=1
+      DynamicUser=yes
+      AmbientCapabilities=CAP_NET_BIND_SERVICE
+      Restart=always
+      StandardOutput=journal
+      StandardError=journal
+      SyslogIdentifier=${service_name}
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - mkdir -p /var/www
+  - sh -c 'echo "<h1>OK - $(hostname)</h1>" > /var/www/index.html'
+  - chmod 755 /var/www
+  - chmod 644 /var/www/index.html
+  - systemctl enable --now rsyslog
+  - systemctl daemon-reload
+  - systemctl enable --now ${service_name}.service
+  - logger -t ${service_name} "Application started successfully"

@@ -1,0 +1,36 @@
+# Terraform working directory
+.terraform/
+
+# State files (Local State / Git管理対象外)
+*.tfstate
+*.tfstate.*
+
+# Variable files containing real values (terraform.tfvars.example のみ公開)
+*.tfvars
+*.tfvars.json
+
+# Plan output（保存 plan は dev.tfplan 等 *.tfplan 形式で作成する）
+*.tfplan
+tfplan
+
+# ZIP archives (GitHub 公開対象外)
+*.zip
+
+# Crash logs
+crash.log
+crash.*.log
+
+# Override files
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# CLI configuration
+.terraformrc
+terraform.rc
+
+# SSH keys (誤コミット防止)
+*.pem
+id_rsa*
+id_ed25519*

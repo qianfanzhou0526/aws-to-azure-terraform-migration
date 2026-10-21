@@ -1,2 +1,198 @@
 # aws-to-azure-terraform-migration
 既存AWS基盤をMicrosoft Azureへ移行する個人開発プロジェクト。TerraformによるIaC実装および生成AIを活用した設計・開発・レビューを実施。
+
+> 現行AWS Terraformソースコードは著作権上の理由により本リポジトリへ転載しない。本リポジトリでは構成・移行方針・Azure実装・テスト結果を示す。
+
+## 構成概要
+
+インターネットからの HTTP/80 を Application Gateway で受信し、Backend Subnet 上の 2 台の Azure VM へ転送する。
+Backend VM は Public IP を持たず、Inbound は Application Gateway 経由のみ、Outbound は NAT Gateway 経由とする。
+監視・ログ・通知は Azure Monitor / Log Analytics / Action Group で行い、Azure Monitor Workbook で可視化する。
+
+```
+Internet ──HTTP/80──> Application Gateway (Standard_v2, 10.0.1.0/24)
+                              │ HTTP/80
+                              ▼
+                      Backend Subnet (10.0.3.0/24) ──Outbound──> NAT Gateway ──> Internet / Azure Monitor
+                       ├─ VM01 (Zone 1, Ubuntu 24.04, Public IPなし)
+                       └─ VM02 (Zone 2, Ubuntu 24.04, Public IPなし)
+
+Azure Monitor Agent + DCR (Syslog) ──> Log Analytics ──> Alert ──> Action Group ──> Email
+Azure Monitor Workbook（VM / Application Gateway / Alert / Log Error の統合ビュー）
+```
+
+| リソース | 内容 |
+|---|---|
+| Region | Japan East |
+| VNet | 10.0.0.0/16 |
+| Subnet | Application Gateway 専用 10.0.1.0/24、Backend 10.0.3.0/24 |
+| Application Gateway | Standard_v2、Capacity 1、HTTP/80 Listener、Backend Pool（VM01 / VM02）、HTTP Health Probe |
+| Backend VM | Azure B-series × 2、Ubuntu Server 24.04 LTS、SSH公開鍵認証のみ、System Assigned Managed Identity、cloud-init で Python HTTP Server を起動 |
+| NSG | Application Gateway Subnet / Backend Subnet にそれぞれ関連付け |
+| NAT Gateway | Backend Subnet の Outbound 通信用 |
+| 監視 | Log Analytics、AMA + DCR（Syslog）、Metric Alert、Log Search Alert、Action Group（Email）、Workbook |
+
+対象外: Database（Subnet / NSG 含む）、HTTPS / 証明書、Remote Backend、CI/CD、WAF、Autoscaling、Private Endpoint。
+
+### Backend NSG（Inbound）
+
+Backend へのアプリケーション通信は Application Gateway からの転送のみ許可する。
+NSG 既定ルール `AllowVNetInBound`（65000）により AppGW 以外の VNet 内リソースからの通信が許可されるため、それより高い優先度で明示的に拒否する。
+
+| 優先度 | ルール | 内容 |
+|---|---|---|
+| 100 | Allow-AppGW-HTTP-Inbound | AppGW Subnet → Backend TCP/80 Allow（転送・Health Probe） |
+| 200 | Deny-Internet-HTTP-Inbound | Internet → Backend TCP/80 Deny |
+| 210 | Deny-Internet-SSH-Inbound | Internet → Backend TCP/22 Deny |
+| 4000 | Allow-AzureLoadBalancer-Inbound | AzureLoadBalancer Allow（既定ルール相当。Azure プラットフォーム通信を Deny-VNet より前に明示許可） |
+| 4096 | Deny-VNet-Inbound | VirtualNetwork → Backend 全通信 Deny（既定 AllowVNetInBound より優先） |
+
+Outbound は NSG 既定ルールのまま（NAT Gateway 経由で Azure Monitor / OS パッケージ取得）。
+
+### 監視の意味づけ
+
+| Alert / 表示 | Metric / データ | 意味 |
+|---|---|---|
+| `*-agw-response-5xx-high` | `ResponseStatus`（HttpStatusGroup=5xx） | Application Gateway を経由してクライアントへ返却された 5xx レスポンス |
+| `*-agw-backend-response-5xx-high` | `BackendResponseStatus`（HttpStatusGroup=5xx） | Backend が Application Gateway へ返した 5xx レスポンス |
+| `*-agw-unhealthy-hosts` | `UnhealthyHostCount` | Health Probe で異常と判定された Backend 数 |
+| `*-ama-heartbeat-missing` | Log Analytics `Heartbeat` | AMA が Azure Monitor と正常に通信していること |
+| `*-log-error-<pattern>` | Log Analytics `Syslog` | Syslog に対象エラーパターンが出力されたこと |
+
+- AMA Heartbeat は「AMA が正常に通信していること」を確認する監視であり、`journald → rsyslog → AMA → Syslog` のログ収集経路全体を保証するものではない。rsyslog 停止や DCR 設定不備で Syslog が届かない場合でも Heartbeat は正常となり得るため、Syslog の実ログ到着は別途テストで確認する。
+- Log Search Alert（Heartbeat / Error Pattern）は、新規 Workspace でデータ到着前に作成時の query validation が失敗しないよう `skip_query_validation = true` としている。そのため KQL の正しさと Alert 発報は Azure 実環境で必ず確認する。
+
+## ディレクトリ構成
+
+```
+.
+├── envs/
+│   └── dev/                      # Root Module（環境固有値は terraform.tfvars に集約）
+│       ├── versions.tf
+│       ├── providers.tf
+│       ├── main.tf
+│       ├── variables.tf
+│       ├── outputs.tf
+│       └── terraform.tfvars.example
+└── modules/
+    ├── network/                  # Resource Group、VNet、Subnet、NAT Gateway
+    ├── security/                 # NSG、NSG ルール、Subnet 関連付け
+    ├── compute/                  # NIC、VM、cloud-init
+    ├── application_gateway/      # Public IP、Application Gateway、Backend Pool 関連付け
+    └── monitoring/               # Log Analytics、AMA、DCR、Alert、Action Group、Workbook
+```
+
+### Module 間の主要な依存関係
+
+Terraform は dependency graph に基づき、依存のないリソースを並列に作成する。Module 単位で完全な直列順序になるわけではなく、主な依存関係は以下のとおり。
+
+- `network` → `security`: Subnet に NSG を関連付ける
+- `network` → `security` → `compute`: NIC は NAT Gateway と Backend NSG の関連付け後の Subnet ID を参照する（NAT Gateway / NAT Public IP → NAT Public IP 関連付け → Backend Subnet NAT 関連付け → Backend NSG 関連付け → NIC → VM）
+- `security` → `application_gateway`: AppGW は NSG（GatewayManager 等の Azure 必須ルールを含む）関連付け後の AppGW Subnet ID を参照する
+- `compute` → `application_gateway`: Backend Pool に VM の NIC を関連付ける
+- `compute` / `application_gateway` → `monitoring`: VM / AppGW を Alert・AMA・DCR・Workbook の対象とする
+
+## 前提条件
+
+- Terraform >= 1.6
+- AzureRM Provider ~> 4.0
+- Azure CLI（`az login` 済み）
+- SSH 公開鍵
+
+## デプロイ手順
+
+> 本フェーズでは `terraform apply` を実施しない。以下は後続の検証フェーズで使用する手順。
+
+```bash
+cd envs/dev
+
+# 1. 変数ファイルを作成し、実値を設定する（Git 管理対象外）
+cp terraform.tfvars.example terraform.tfvars
+
+# 2. Azure 認証（Subscription ID はコードに記載せず環境変数で指定する）
+az login
+export ARM_SUBSCRIPTION_ID="<subscription-id>"
+
+# 3. 初期化・静的確認
+terraform init
+terraform fmt -recursive -check ../..
+terraform validate
+
+# 4. 計画・適用（保存 plan は .gitignore の *.tfplan に一致する名前とし、Git に追加しない）
+terraform plan -out=dev.tfplan
+terraform apply dev.tfplan
+```
+
+`vm_size`、`vm_zones`、`appgw_zones` は Japan East での対応状況・価格を確認して plan 前に確定する。
+`vm_zones` は重複不可、かつ `vm_count` 以上の要素数とする（各 VM を異なる Zone に配置するため。validation / precondition で確認）。
+
+## テスト手順（実機検証）
+
+### VM 内操作の方針
+
+Backend VM は Public IP を持たず、Internet からの SSH（TCP/22）も許可しない（設計変更しない）。
+VM 内での操作が必要な試験は **Azure Run Command** で実行する。
+
+```bash
+RG=$(terraform output -raw resource_group_name)
+VM=<backend_vm_names の値（例: zhou-3tier-dev-vm-01）>
+
+az vm run-command invoke -g "$RG" -n "$VM" \
+  --command-id RunShellScript --scripts "<実行するコマンド>"
+```
+
+CPU 負荷試験は、上記の `RG` / `VM` を設定した Bash で次のコマンドを実行する。`--scripts` を単一引用符で囲み、`$()` を操作端末側で展開せず、リモート VM 側で評価する。
+
+```bash
+az vm run-command invoke -g "$RG" -n "$VM" \
+  --command-id RunShellScript \
+  --scripts 'for i in $(seq $(nproc)); do timeout 600 yes > /dev/null & done; wait'
+```
+
+CPU 負荷は `timeout` により最大 10 分で自動終了する。実行中は同じ VM へ別の Run Command を送らず、自動終了を待つ。
+
+### 試験項目
+
+| 観点 | 実行方法 | 期待結果 | 復旧方法 |
+|---|---|---|---|
+| 疎通確認 | `curl http://<appgw_public_ip>/` を複数回実行 | VM01 / VM02 のホスト名が返る | - |
+| セキュリティ確認 | Portal / CLI で Backend NIC・NSG を確認 | Backend VM に Public IP がなく、Internet から直接アクセスできない | - |
+| Heartbeat 到着確認 | Log Analytics で `Heartbeat \| where TimeGenerated > ago(15m) \| summarize max(TimeGenerated) by Computer` | 全 Backend VM の Heartbeat が到着している | - |
+| Syslog 実ログ到着確認 | Run Command: `logger -t simple-web "syslog arrival test"` → Log Analytics で `Syslog \| where SyslogMessage has "arrival"` | 実行した VM の Syslog レコードが到着する（`journald → rsyslog → AMA → Syslog` 経路の確認） | - |
+| Error Pattern Alert 発報確認 | Run Command: `logger -t simple-web "error test"` | `*-log-error-error` Alert が発報し、Email を受信する | 自動解決（auto mitigation）を待つ |
+| CPU 監視確認 | 上記の CPU 負荷試験用 Run Command を実行（最大10分間 CPU 負荷） | CPU Metric Alert が発報する | `timeout` による自動終了を待つ |
+| Agent 異常確認 | Run Command: `systemctl list-units 'azuremonitor*'` で AMA のサービス名を確認後、`systemctl stop azuremonitoragent`（バージョンにより `azuremonitor-agentlauncher` / `azuremonitor-coreagent` も停止） | Heartbeat 欠損 Alert が発報する | Run Command で停止したサービスを `systemctl start` し、Heartbeat 再到着・Alert 解決を確認 |
+| Gateway 監視確認 | Run Command（VM01）: `systemctl stop simple-web` | Unhealthy Host Alert が発報する | Run Command で `systemctl start simple-web`、Backend Health が Healthy に戻ることを確認 |
+| Backend 1台停止時の転送確認 | `az vm deallocate -g "$RG" -n <VM01>` 後に `curl http://<appgw_public_ip>/` を複数回実行 | VM02 のホスト名のみ返り、サービスが継続する（VM Availability / Unhealthy Host Alert も発報し得る） | `az vm start -g "$RG" -n <VM01>`、Backend Health が Healthy に戻り VM01 にも振り分けられることを確認 |
+| 5xx 監視確認 | Workbook で ResponseStatus / BackendResponseStatus を確認 | 両者が区別して表示される（ResponseStatus = AppGW 経由でクライアントへ返却された 5xx、BackendResponseStatus = Backend が AppGW へ返した 5xx） | - |
+| 通知確認 | 上記 Alert 発報時 | Action Group 経由で Email を受信する | - |
+| 可視化確認 | Workbook を表示 | VM / Application Gateway / Alert / Log Error が表示される | - |
+
+- Heartbeat 到着確認・Syslog 実ログ到着確認・Error Pattern Alert 発報確認は、それぞれ確認対象の経路が異なるため個別に実施する。
+- Log Search Alert は `skip_query_validation = true` で作成するため、KQL がエラーなく実行できること・Alert が意図どおり発報／解決することを実環境で確認する。
+- Agent 停止中は AMA 拡張機能の自動アップグレード等によりサービスが再起動される可能性があるため、試験中はサービス状態を確認する。
+
+## 削除手順
+
+検証完了後は継続課金を防ぐため、必ず削除する。
+
+```bash
+cd envs/dev
+terraform destroy
+```
+
+## State / Git 管理方針
+
+- Local State を使用し、`*.tfstate` / `*.tfstate.*` は Git 管理対象外。
+- 実値を含む `terraform.tfvars` は Git 管理対象外とし、`terraform.tfvars.example` のみ公開する。
+- `.terraform.lock.hcl` は Git 管理対象、`.terraform/` は管理対象外。
+- 保存 plan（`dev.tfplan` 等の `*.tfplan`）は機密値を含み得るため Git 管理対象外。
+- レビュー作業用を含む ZIP（`*.zip`）は公開対象外のため Git 管理対象外。
+- 認証情報・秘密鍵・パスワード等はリポジトリへ保存しない。
+
+## AI 活用方針
+
+- 要件定義・基本設計は開発者が主導し、AI は文書化・検討を支援する。
+- Terraform コードは確定した基本設計書を入力として Claude Code で生成し、開発者がレビューする。
+- 生成 AI とは別観点の AI レビューおよび開発者レビュー（設計整合性・不要リソース・セキュリティ・変数/Output・命名）を実施する。
+- 要件・設計・テスト結果の最終判断は開発者本人が行う。
