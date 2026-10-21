@@ -1,7 +1,53 @@
 # aws-to-azure-terraform-migration
-既存AWS基盤をMicrosoft Azureへ移行する個人開発プロジェクト。TerraformによるIaC実装および生成AIを活用した設計・開発・レビューを実施。
 
-> 現行AWS Terraformソースコードは著作権上の理由により本リポジトリへ転載しない。本リポジトリでは構成・移行方針・Azure実装・テスト結果を示す。
+既存の AWS 基盤（ALB + EC2 2台 + CloudWatch 監視）を Microsoft Azure へ移行する個人開発プロジェクト。
+
+| 観点 | 内容 |
+|---|---|
+| 目的 | AWS で構築済みの Web 基盤を、AWS の構成を 1:1 で写すのではなく Azure の設計モデルに合わせて再設計し、Terraform で再現可能な形で移行する |
+| 設計・実装したもの | 要件定義書・基本設計書の作成、Azure Terraform（Application Gateway / Backend VM 2台・Zone 分散 / NSG / NAT Gateway / Azure Monitor・Log Analytics・Alert・Workbook）の module 構成での実装 |
+| AI の活用 | Claude Code による Terraform 実装と、Codex による独立コードレビューを分担させたクロスレビュー体制。要件・設計・スコープ・レビュー指摘の採否・最終承認は開発者本人が担当 |
+| 現在のステータス | Static Review 完了（GO）。`terraform plan` / `apply` と Azure 実環境検証は後続工程 |
+
+> 現行の AWS Terraform ソースコードは著作権上の理由により本リポジトリへ転載しない。本リポジトリでは構成・移行方針・Azure 実装・テスト方針を示す。
+
+## 公開ドキュメント
+
+| ドキュメント | 内容 |
+|---|---|
+| [要件定義書](docs/requirements/AWS_to_Azure_Migration_Requirements.pdf) | 移行の目的・対象範囲・対象外・非機能要件 |
+| [基本設計書](docs/design/AWS_to_Azure_Migration_Basic_Design.pdf) | ネットワーク・セキュリティ・監視/ログ・Terraform 構成・テスト方針 |
+| [AI-Assisted Development & Review Process](docs/AI_ASSISTED_DEVELOPMENT.md) | AI と開発者の役割分担、開発・レビューの進め方 |
+| [AI Code Review Report](docs/reviews/AI_CODE_REVIEW_REPORT.md) | AI レビューの指摘内容、採否の判断、対応結果 |
+
+## 開発プロセスと役割分担
+
+```
+要件定義 → 基本設計 → Claude Code による Terraform 実装 → Codex による独立レビュー
+  → 開発者による指摘内容・スコープ判断 → 修正・再レビュー → Final Cross Review → Static Review GO
+```
+
+| 役割 | 担当 |
+|---|---|
+| 要件定義・基本設計・スコープ決定・レビュー指摘の採否・最終承認 | **開発者本人** |
+| Terraform 実装・修正 | Claude Code |
+| 独立コードレビュー | Codex |
+
+- AI が自動的に設計・判断したプロジェクトではない。AI はレビュー指摘を出すが、そのまま機械的に反映せず、要件・基本設計・Azure 仕様・プロジェクトスコープに照らして開発者が採否を決めた（例: 指摘を採用しつつ、HTTPS・WAF・Private Endpoint 等のスコープ拡張は行わない）。
+- 実装担当とレビュー担当の AI を分け、同じ AI が自分の出力をレビューする構成にしていない。
+- レビューの詳細は [AI-Assisted Development & Review Process](docs/AI_ASSISTED_DEVELOPMENT.md) と [AI Code Review Report](docs/reviews/AI_CODE_REVIEW_REPORT.md) を参照。
+
+### Static Review 結果
+
+| 項目 | 結果 |
+|---|---|
+| P0（plan 前に修正必須） | 0 |
+| P1（plan 前の修正を強く推奨） | 0 |
+| `terraform fmt -recursive -check` | Success |
+| `terraform validate` | Success |
+| Final Verdict | **GO** |
+
+> Static Review の GO は、コード・設計の静的確認の結果であり、Azure 実環境での動作確認の完了を意味しない。`terraform plan` / `apply` および Azure 実環境での検証（[テスト手順](#テスト手順実機検証)）は後続工程で実施する。
 
 ## 構成概要
 
@@ -66,6 +112,11 @@ Outbound は NSG 既定ルールのまま（NAT Gateway 経由で Azure Monitor 
 
 ```
 .
+├── docs/
+│   ├── requirements/             # 要件定義書（PDF）
+│   ├── design/                   # 基本設計書（PDF）
+│   ├── reviews/                  # AI Code Review Report
+│   └── AI_ASSISTED_DEVELOPMENT.md
 ├── envs/
 │   └── dev/                      # Root Module（環境固有値は terraform.tfvars に集約）
 │       ├── versions.tf
@@ -193,6 +244,6 @@ terraform destroy
 ## AI 活用方針
 
 - 要件定義・基本設計は開発者が主導し、AI は文書化・検討を支援する。
-- Terraform コードは確定した基本設計書を入力として Claude Code で生成し、開発者がレビューする。
-- 生成 AI とは別観点の AI レビューおよび開発者レビュー（設計整合性・不要リソース・セキュリティ・変数/Output・命名）を実施する。
-- 要件・設計・テスト結果の最終判断は開発者本人が行う。
+- Terraform コードは確定した基本設計書を入力として Claude Code で実装し、Codex による独立レビューと開発者レビューを経て修正する。
+- 要件・設計・スコープ・レビュー指摘の採否・テスト結果の最終判断は開発者本人が行う。
+- 詳細は [AI-Assisted Development & Review Process](docs/AI_ASSISTED_DEVELOPMENT.md) / [AI Code Review Report](docs/reviews/AI_CODE_REVIEW_REPORT.md) を参照。
