@@ -1,3 +1,7 @@
+[日本語](#japanese) | [English](#english)
+
+<a id="japanese"></a>
+
 # aws-to-azure-terraform-migration
 
 既存の AWS 基盤（ALB + EC2 2台 + CloudWatch 監視）を Microsoft Azure へ移行する個人開発プロジェクト。
@@ -247,3 +251,257 @@ terraform destroy
 - Terraform コードは確定した基本設計書を入力として Claude Code で実装し、Codex による独立レビューと開発者レビューを経て修正する。
 - 要件・設計・スコープ・レビュー指摘の採否・テスト結果の最終判断は開発者本人が行う。
 - 詳細は [AI-Assisted Development & Review Process](docs/AI_ASSISTED_DEVELOPMENT.md) / [AI Code Review Report](docs/reviews/AI_CODE_REVIEW_REPORT.md) を参照。
+
+---
+
+<a id="english"></a>
+
+# aws-to-azure-terraform-migration
+
+A personal development project to migrate an existing AWS infrastructure (an ALB, two EC2 instances, and CloudWatch monitoring) to Microsoft Azure.
+
+| Area | Description |
+|---|---|
+| Objective | Migrate an existing AWS web infrastructure by redesigning it around Azure's architecture model, rather than reproducing the AWS configuration one-to-one, and make the deployment reproducible with Terraform. |
+| Design and implementation | Requirements specification and high-level design documents; a modular Azure Terraform implementation covering Application Gateway, two backend VMs distributed across availability zones, NSGs, NAT Gateway, Azure Monitor, Log Analytics, alerts, and a workbook. |
+| Use of AI | A cross-review workflow with Claude Code handling Terraform implementation and Codex providing independent code review. The developer owns requirements, design, scope, decisions on review findings, and final approval. |
+| Current status | Static review completed (**GO**). `terraform plan` / `apply` and validation in a live Azure environment are scheduled for a subsequent phase. |
+
+> The existing AWS Terraform source code is not reproduced in this repository for copyright reasons. This repository presents the architecture, migration approach, Azure implementation, and test strategy.
+
+## Public Documentation
+
+| Document | Description |
+|---|---|
+| [Requirements Specification](docs/requirements/AWS_to_Azure_Migration_Requirements.pdf) | Migration objectives, scope, exclusions, and non-functional requirements |
+| [High-Level Design](docs/design/AWS_to_Azure_Migration_Basic_Design.pdf) | Networking, security, monitoring and logging, Terraform structure, and test strategy |
+| [AI-Assisted Development & Review Process](docs/AI_ASSISTED_DEVELOPMENT.md) | Responsibilities of AI tools and the developer, and the development and review workflow |
+| [AI Code Review Report](docs/reviews/AI_CODE_REVIEW_REPORT.md) | AI review findings, acceptance or rejection decisions, and remediation results |
+
+## Development Process and Responsibilities
+
+```
+Requirements definition → High-level design → Terraform implementation by Claude Code → Independent review by Codex
+  → Developer assessment of findings and scope → Remediation and re-review → Final Cross Review → Static Review GO
+```
+
+| Responsibility | Owner |
+|---|---|
+| Requirements definition, high-level design, scope decisions, acceptance or rejection of review findings, and final approval | **The developer** |
+| Terraform implementation and remediation | Claude Code |
+| Independent code review | Codex |
+
+- AI did not autonomously design the project or make project decisions. AI generated review findings, but these were not applied mechanically. The developer evaluated each finding against the requirements, high-level design, Azure specifications, and project scope before deciding whether to accept it (for example, accepting findings while keeping HTTPS, WAF, and Private Endpoint outside the project scope).
+- Separate AI tools handled implementation and review, so the implementation was not reviewed by the same AI tool that produced it.
+- See [AI-Assisted Development & Review Process](docs/AI_ASSISTED_DEVELOPMENT.md) and [AI Code Review Report](docs/reviews/AI_CODE_REVIEW_REPORT.md) for details.
+
+### Static Review Results
+
+| Item | Result |
+|---|---|
+| P0 (must be resolved before plan) | 0 |
+| P1 (resolution strongly recommended before plan) | 0 |
+| `terraform fmt -recursive -check` | Success |
+| `terraform validate` | Success |
+| Final Verdict | **GO** |
+
+> The static review GO verdict reflects static checks of the code and design; it does not mean that validation in a live Azure environment is complete. `terraform plan` / `apply` and live Azure validation ([Test Procedures](#test-procedures-live-environment-validation)) will be performed in a subsequent phase.
+
+## Architecture Overview
+
+Application Gateway accepts HTTP traffic on port 80 from the internet and forwards it to two Azure VMs in the backend subnet.
+The backend VMs have no public IP addresses. Inbound traffic reaches them only through Application Gateway, and outbound traffic uses NAT Gateway.
+Azure Monitor, Log Analytics, and an Action Group provide monitoring, logging, and notifications, with visualization through an Azure Monitor Workbook.
+
+```
+Internet ──HTTP/80──> Application Gateway (Standard_v2, 10.0.1.0/24)
+                              │ HTTP/80
+                              ▼
+                      Backend Subnet (10.0.3.0/24) ──Outbound──> NAT Gateway ──> Internet / Azure Monitor
+                       ├─ VM01 (Zone 1, Ubuntu 24.04, no public IP)
+                       └─ VM02 (Zone 2, Ubuntu 24.04, no public IP)
+
+Azure Monitor Agent + DCR (Syslog) ──> Log Analytics ──> Alert ──> Action Group ──> Email
+Azure Monitor Workbook (consolidated view of VMs / Application Gateway / alerts / log errors)
+```
+
+| Resource | Configuration |
+|---|---|
+| Region | Japan East |
+| VNet | 10.0.0.0/16 |
+| Subnets | Dedicated Application Gateway subnet: 10.0.1.0/24; backend subnet: 10.0.3.0/24 |
+| Application Gateway | Standard_v2, capacity 1, HTTP listener on port 80, backend pool (VM01 / VM02), HTTP health probe |
+| Backend VMs | Two Azure B-series VMs, Ubuntu Server 24.04 LTS, SSH public key authentication only, system-assigned managed identities, Python HTTP server started through cloud-init |
+| NSGs | Associated with the Application Gateway subnet and backend subnet, respectively |
+| NAT Gateway | Outbound connectivity for the backend subnet |
+| Monitoring | Log Analytics, Azure Monitor Agent (AMA) + Data Collection Rule (DCR) for Syslog, metric alerts, log search alerts, Action Group (email), and workbook |
+
+Out of scope: databases (including database subnets and NSGs), HTTPS / certificates, remote backend, CI/CD, WAF, autoscaling, and Private Endpoint.
+
+### Backend NSG (Inbound)
+
+Application traffic to the backend is allowed only when forwarded by Application Gateway.
+The default NSG rule `AllowVNetInBound` (65000) would otherwise allow traffic from VNet resources other than Application Gateway, so an explicit deny rule with a higher priority takes precedence.
+
+| Priority | Rule | Description |
+|---|---|---|
+| 100 | Allow-AppGW-HTTP-Inbound | Allow Application Gateway subnet → backend TCP/80 (forwarded traffic and health probes) |
+| 200 | Deny-Internet-HTTP-Inbound | Deny Internet → backend TCP/80 |
+| 210 | Deny-Internet-SSH-Inbound | Deny Internet → backend TCP/22 |
+| 4000 | Allow-AzureLoadBalancer-Inbound | Allow AzureLoadBalancer traffic (equivalent to the default rule; explicitly allows Azure platform traffic before Deny-VNet) |
+| 4096 | Deny-VNet-Inbound | Deny all VirtualNetwork → backend traffic (takes precedence over the default AllowVNetInBound rule) |
+
+Outbound traffic uses the default NSG rules (Azure Monitor access and OS package downloads through NAT Gateway).
+
+### Monitoring Semantics
+
+| Alert / View | Metric / Data | Meaning |
+|---|---|---|
+| `*-agw-response-5xx-high` | `ResponseStatus` (HttpStatusGroup=5xx) | 5xx responses returned to clients through Application Gateway |
+| `*-agw-backend-response-5xx-high` | `BackendResponseStatus` (HttpStatusGroup=5xx) | 5xx responses returned by the backend to Application Gateway |
+| `*-agw-unhealthy-hosts` | `UnhealthyHostCount` | Number of backends identified as unhealthy by health probes |
+| `*-ama-heartbeat-missing` | Log Analytics `Heartbeat` | Whether AMA is communicating successfully with Azure Monitor |
+| `*-log-error-<pattern>` | Log Analytics `Syslog` | Whether a target error pattern has been written to Syslog |
+
+- AMA Heartbeat monitoring confirms that AMA is communicating successfully; it does not guarantee that the entire `journald → rsyslog → AMA → Syslog` collection pipeline is working. Heartbeat can remain healthy even when Syslog data is not arriving because rsyslog has stopped or the DCR is misconfigured. Actual Syslog ingestion must therefore be verified in a separate test.
+- Log search alerts (Heartbeat / Error Pattern) use `skip_query_validation = true` to prevent query validation from failing at creation time in a new workspace before data has arrived. KQL correctness and alert firing must therefore be verified in a live Azure environment.
+
+## Directory Structure
+
+```
+.
+├── docs/
+│   ├── requirements/             # Requirements specification (PDF)
+│   ├── design/                   # High-level design (PDF)
+│   ├── reviews/                  # AI Code Review Report
+│   └── AI_ASSISTED_DEVELOPMENT.md
+├── envs/
+│   └── dev/                      # Root module (environment-specific values centralized in terraform.tfvars)
+│       ├── versions.tf
+│       ├── providers.tf
+│       ├── main.tf
+│       ├── variables.tf
+│       ├── outputs.tf
+│       └── terraform.tfvars.example
+└── modules/
+    ├── network/                  # Resource group, VNet, subnets, NAT Gateway
+    ├── security/                 # NSGs, NSG rules, subnet associations
+    ├── compute/                  # NICs, VMs, cloud-init
+    ├── application_gateway/      # Public IP, Application Gateway, backend pool associations
+    └── monitoring/               # Log Analytics, AMA, DCR, alerts, Action Group, workbook
+```
+
+### Key Dependencies Between Modules
+
+Terraform creates independent resources in parallel based on its dependency graph. Modules do not execute in a strictly sequential order. The main dependencies are:
+
+- `network` → `security`: Associate NSGs with subnets.
+- `network` → `security` → `compute`: NICs reference the subnet ID after the NAT Gateway and backend NSG associations are established (NAT Gateway / NAT public IP → NAT public IP association → backend subnet NAT association → backend NSG association → NIC → VM).
+- `security` → `application_gateway`: Application Gateway references its subnet ID after the NSG is associated, including Azure-required rules such as GatewayManager.
+- `compute` → `application_gateway`: Associate VM NICs with the backend pool.
+- `compute` / `application_gateway` → `monitoring`: Use VMs / Application Gateway as targets for alerts, AMA, DCRs, and the workbook.
+
+## Prerequisites
+
+- Terraform >= 1.6
+- AzureRM Provider ~> 4.0
+- Azure CLI (authenticated with `az login`)
+- SSH public key
+
+## Deployment Procedure
+
+> `terraform apply` is not performed in the current phase. The following procedure is intended for the subsequent validation phase.
+
+```bash
+cd envs/dev
+
+# 1. Create the variable file and populate it with actual values (excluded from Git)
+cp terraform.tfvars.example terraform.tfvars
+
+# 2. Authenticate to Azure (set the subscription ID through an environment variable, not in code)
+az login
+export ARM_SUBSCRIPTION_ID="<subscription-id>"
+
+# 3. Initialize and perform static checks
+terraform init
+terraform fmt -recursive -check ../..
+terraform validate
+
+# 4. Plan and apply (use a saved plan filename matching *.tfplan in .gitignore; do not add it to Git)
+terraform plan -out=dev.tfplan
+terraform apply dev.tfplan
+```
+
+Confirm availability and pricing in Japan East before finalizing `vm_size`, `vm_zones`, and `appgw_zones`, and before running plan.
+`vm_zones` must contain no duplicates and must have at least `vm_count` entries so that each VM is placed in a different availability zone. These constraints are checked through validation / preconditions.
+
+## Test Procedures (Live Environment Validation)
+
+### Running Commands Inside VMs
+
+Backend VMs have no public IP addresses, and SSH (TCP/22) from the internet is not allowed. This design remains unchanged.
+Tests that require commands inside a VM use **Azure Run Command**.
+
+```bash
+RG=$(terraform output -raw resource_group_name)
+VM=<value from backend_vm_names (e.g., zhou-3tier-dev-vm-01)>
+
+az vm run-command invoke -g "$RG" -n "$VM" \
+  --command-id RunShellScript --scripts "<command to execute>"
+```
+
+For the CPU load test, run the following command in Bash after setting `RG` / `VM` as above. Enclose the `--scripts` argument in single quotes so that `$()` is evaluated on the remote VM rather than expanded on the local terminal.
+
+```bash
+az vm run-command invoke -g "$RG" -n "$VM" \
+  --command-id RunShellScript \
+  --scripts 'for i in $(seq $(nproc)); do timeout 600 yes > /dev/null & done; wait'
+```
+
+`timeout` automatically stops the CPU load after a maximum of 10 minutes. While the test is running, do not send another Run Command to the same VM; wait for it to finish automatically.
+
+### Test Cases
+
+| Area | Procedure | Expected Result | Recovery |
+|---|---|---|---|
+| Connectivity | Run `curl http://<appgw_public_ip>/` multiple times | Hostnames from VM01 / VM02 are returned | - |
+| Security | Inspect backend NICs and NSGs in the portal / CLI | Backend VMs have no public IP addresses and cannot be accessed directly from the internet | - |
+| Heartbeat ingestion | Run `Heartbeat \| where TimeGenerated > ago(15m) \| summarize max(TimeGenerated) by Computer` in Log Analytics | Heartbeats from all backend VMs are present | - |
+| Actual Syslog ingestion | Run Command: `logger -t simple-web "syslog arrival test"` → run `Syslog \| where SyslogMessage has "arrival"` in Log Analytics | A Syslog record from the tested VM arrives, confirming the `journald → rsyslog → AMA → Syslog` pipeline | - |
+| Error pattern alert firing | Run Command: `logger -t simple-web "error test"` | The `*-log-error-error` alert fires and an email is received | Wait for automatic resolution (auto mitigation) |
+| CPU monitoring | Execute the CPU load test Run Command above (CPU load for up to 10 minutes) | The CPU metric alert fires | Wait for `timeout` to stop the load automatically |
+| Agent failure | Use Run Command: `systemctl list-units 'azuremonitor*'` to identify AMA service names, then run `systemctl stop azuremonitoragent` (depending on the version, also stop `azuremonitor-agentlauncher` / `azuremonitor-coreagent`) | The missing heartbeat alert fires | Use Run Command to run `systemctl start` for the stopped services; confirm heartbeat ingestion resumes and the alert resolves |
+| Gateway monitoring | Run Command (VM01): `systemctl stop simple-web` | The unhealthy host alert fires | Use Run Command to run `systemctl start simple-web`; confirm backend health returns to Healthy |
+| Traffic forwarding with one backend stopped | Run `az vm deallocate -g "$RG" -n <VM01>`, then run `curl http://<appgw_public_ip>/` multiple times | Only the VM02 hostname is returned and service continues (VM availability / unhealthy host alerts may also fire) | Run `az vm start -g "$RG" -n <VM01>`; confirm backend health returns to Healthy and traffic is also routed to VM01 again |
+| 5xx monitoring | Inspect ResponseStatus / BackendResponseStatus in the workbook | The two are displayed separately (ResponseStatus = 5xx responses returned to clients through Application Gateway; BackendResponseStatus = 5xx responses returned by the backend to Application Gateway) | - |
+| Notifications | Trigger the alerts described above | Email is received through the Action Group | - |
+| Visualization | Open the workbook | VMs / Application Gateway / alerts / log errors are displayed | - |
+
+- Perform heartbeat ingestion, actual Syslog ingestion, and error pattern alert firing tests separately because each verifies a different path.
+- Because log search alerts are created with `skip_query_validation = true`, verify in the live environment that KQL executes without errors and that alerts fire and resolve as intended.
+- While the agent is stopped, services may restart because of mechanisms such as automatic upgrades of the AMA extension. Check service status throughout the test.
+
+## Cleanup Procedure
+
+After validation is complete, delete the resources to prevent ongoing charges.
+
+```bash
+cd envs/dev
+terraform destroy
+```
+
+## State and Git Management Policy
+
+- Use local state; exclude `*.tfstate` / `*.tfstate.*` from Git.
+- Exclude `terraform.tfvars`, which contains actual values, from Git; publish only `terraform.tfvars.example`.
+- Track `.terraform.lock.hcl` in Git; exclude `.terraform/`.
+- Exclude saved plans (`*.tfplan`, such as `dev.tfplan`) from Git because they may contain sensitive values.
+- Exclude ZIP files (`*.zip`), including review archives, from Git because they are not intended for publication.
+- Do not store credentials, private keys, passwords, or other secrets in the repository.
+
+## AI Usage Policy
+
+- The developer leads requirements definition and high-level design; AI assists with documentation and evaluation.
+- Claude Code implements the Terraform code using the finalized high-level design document as input. The code is then revised following independent review by Codex and review by the developer.
+- The developer makes the final decisions on requirements, design, scope, acceptance or rejection of review findings, and test results.
+- See [AI-Assisted Development & Review Process](docs/AI_ASSISTED_DEVELOPMENT.md) / [AI Code Review Report](docs/reviews/AI_CODE_REVIEW_REPORT.md) for details.
